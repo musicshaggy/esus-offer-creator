@@ -1,4 +1,20 @@
-// Presentation only: source documents and canonical invoice values stay unchanged.
+// Polish UI labels, date presentation and explicit tax-case text suggestions.
+export const intraCommunityReason = "Steuerfreie innergemeinschaftliche Lieferung gemäß § 4 Nr. 1 Buchst. b i. V. m. § 6a UStG.";
+
+export function suggestedTaxReason(taxCase, current = "") {
+  if (taxCase === "Innergemeinschaftliche Lieferung" && !current.trim()) return intraCommunityReason;
+  if (taxCase === "19 % Deutschland" && current === intraCommunityReason) return "";
+  return current;
+}
+
+export function displayInvoiceDate(value) {
+  return String(value || "").replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$3.$2.$1");
+}
+
+export function parseInvoiceDate(value) {
+  return String(value || "").trim().replace(/^(\d{2})\.(\d{2})\.(\d{4})$/, "$3-$2-$1");
+}
+
 export const requirementLabels = {
   Pflicht: "Wymagane",
   optional: "Opcjonalne",
@@ -63,7 +79,7 @@ const diagnosticPhrases = {
   "Nicht unterstützter Steuerfall.": "Nieobsługiwany sposób opodatkowania.",
   "Zahlungsart noch nicht unterstützt: bitte Überweisung, SEPA, Online-Zahlung oder Barzahlung wählen.":
     "Wybierz obsługiwaną metodę: przelew, SEPA, płatność online lub gotówkę.",
-  "bitte YYYY-MM-DD verwenden.": "użyj formatu RRRR-MM-DD.",
+  "bitte YYYY-MM-DD verwenden.": "użyj formatu DD.MM.RRRR, np. 31.12.2026.",
   "Ländercode muss aus zwei Großbuchstaben bestehen.":
     "kod kraju musi składać się z dwóch wielkich liter.",
   "Adressschema zur angegebenen elektronischen Adresse":

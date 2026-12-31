@@ -2845,7 +2845,7 @@ function sanitizeSettingsPatch(patch) {
       next.modulePrefs.iaiOrders = {};
       if (isPlainObject(patch.modulePrefs.iaiOrders.documentDrafts)) {
         const documentDrafts = Object.create(null);
-        const fields = ["number","date","deliveryDate","expectedDate","dueDate","reference","recipient","address","contact","servicePeriod","payment","notes"];
+        const fields = ["number","date","deliveryDate","expectedDate","dueDate","reference","recipient","address","contact","servicePeriod","payment","notes","shippingNet","shippingVat"];
         for (const [token, documents] of Object.entries(patch.modulePrefs.iaiOrders.documentDrafts)) {
           if (!token || !isPlainObject(documents)) continue;
           documentDrafts[token] = {};

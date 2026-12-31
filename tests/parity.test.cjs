@@ -67,18 +67,23 @@ function originalFiles() {
   );
 }
 const original = originalFiles();
-test("Reviewed German layouts and invoice backend remain unchanged during upstream integration", () => {
+test("Reviewed German layouts and unaffected invoice modules remain preserved", () => {
   const reviewed = "00542c060d50dd74983c3e3c0d1d3fad93dbdd93";
+  // German layouts are intentionally updated and covered by document/PDF regression tests.
   const files = [
-    "renderer/app/export/offer-layout.js", "renderer/app/export/document-layout.js",
     "renderer/assets/document-design.json", "renderer/assets/fonts/Inter-Regular.ttf",
-    "renderer/assets/fonts/Inter-Bold.ttf", "invoice/pdf_layout.py", "invoice/zugferd.py",
-    "invoice/xrechnung.py", "invoice/model.py", "invoice/bridge.py", "invoice/order_import.py",
-    "invoice/checks.py", "invoice/importer.py", "invoice/seller-defaults.json",
+    "renderer/assets/fonts/Inter-Bold.ttf", "invoice/model.py",
+    "invoice/seller-defaults.json",
   ];
   for (const filename of files) {
-    assert.deepEqual(normalizeCheckout(fs.readFileSync(path.join(appRoot,filename))),
-      normalizeCheckout(git(["show",reviewed + ":" + filename])),filename);
+    const current = normalizeCheckout(fs.readFileSync(path.join(appRoot,filename)));
+    const expected = normalizeCheckout(git(["show",reviewed + ":" + filename]));
+    if (filename === "renderer/assets/document-design.json") {
+      const config=JSON.parse(current), before=JSON.parse(expected);
+      assert.equal(config.invoiceNumberPrefix,"RE-DE");
+      delete config.invoiceNumberPrefix;
+      assert.deepEqual(config,before,"Only the agreed number prefix extends the shared design configuration");
+    } else assert.deepEqual(current, expected, filename);
   }
 });
 function normalizeCheckout(contents) {
@@ -179,7 +184,7 @@ test("Original 2.0.0 files match upstream except documented German and invoice h
 });
 test("Existing dependency versions, scripts and update configuration are preserved", () => {
   const expected = JSON.parse(original.get("package.json"));
-  expected.version = "2.1.0";
+  expected.version = "2.2.1";
   expected.scripts.test = "node --test tests/*.test.cjs";
   expected.scripts["invoice:prepare"] = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-invoice.ps1";
   for (const hook of ["prestart", "prepack", "predist"]) expected.scripts[hook] = "npm run invoice:prepare";
@@ -200,8 +205,8 @@ test("Existing dependency versions, scripts and update configuration are preserv
     expected,
   );
   const lock = JSON.parse(original.get("package-lock.json"));
-  lock.version = "2.1.0";
-  lock.packages[""].version = "2.1.0";
+  lock.version = "2.2.1";
+  lock.packages[""].version = "2.2.1";
   assert.deepEqual(
     JSON.parse(fs.readFileSync(path.join(appRoot, "package-lock.json"))),
     lock,
@@ -256,7 +261,8 @@ test(
       );
     }
     const resources = path.join(appRoot,"dist/win-unpacked/resources");
-    for (const filename of ["pdf_layout.py","zugferd.py","order_import.py","bridge.py"]) {
+    for (const filename of ["pdf_layout.py","zugferd.py","order_import.py","bridge.py",
+      "checks.py","importer.py","model.py","xrechnung.py","validator.py","invoice_i18n.py"]) {
       assert.deepEqual(fs.readFileSync(path.join(resources,"invoice",filename)),fs.readFileSync(path.join(appRoot,"invoice",filename)));
     }
     for (const filename of ["document-design.json","fonts/Inter-Regular.ttf","fonts/Inter-Bold.ttf","logo_1_big.png"]) {

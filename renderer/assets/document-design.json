@@ -57,5 +57,6 @@
     "fontSize": 10
   },
   "footerBottom": 8,
-  "rightMargin": 15
+  "rightMargin": 15,
+  "invoiceNumberPrefix": "RE-DE"
 }

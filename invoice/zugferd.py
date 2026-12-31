@@ -1,5 +1,5 @@
 """Local ZUGFeRD 2.5.2 EN16931: CII, matching PDF, embedding and PDF/A QA."""
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
@@ -163,7 +163,7 @@ def render_invoice(invoice, language="de"):
     if language == "de":
         from pdf_layout import render_invoice_body
         return with_pdfa_profile(render_invoice_body(invoice, money_label, price_label))
-    from pdf_layout import invoice_notes, payment_caption, tracking_font
+    from pdf_layout import invoice_notes, payment_line, exemption_caption, tracking_font
     remarks, tracking = invoice_notes(invoice)
     from invoice_i18n import translator
     tr = translator(language)
@@ -221,9 +221,11 @@ def render_invoice(invoice, language="de"):
     totals.setStyle(TableStyle([("LINEABOVE", (0, -1), (-1, -1), 0.7, colors.HexColor("#8294a3")), ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
     story.extend([totals, Spacer(1, 15)])
     if invoice.tax_case == "Innergemeinschaftliche Lieferung":
-        story.append(paragraph(tr("Steuerfreie innergemeinschaftliche Lieferung: ") + invoice.tax_reason))
-    for label, value in [(tr("Zahlung"), tr(payment_caption(invoice))), (tr("Fällig am"), invoice.due_date),
-                         ("IBAN", invoice.iban if invoice.payment_code in ("30", "58") else ""),
+        story.append(paragraph(exemption_caption(invoice,tr("Steuerfreie innergemeinschaftliche Lieferung: "))))
+    payment=payment_line(invoice,language)
+    if payment:
+        story.append(paragraph(payment))
+    for label, value in [("IBAN", invoice.iban if invoice.payment_code in ("30", "58") else ""),
                          (tr("Verkäufer-USt-ID"), invoice.seller.vat_id), (tr("Verkäufer-Steuernummer"), invoice.seller.tax_id),
                          (tr("Käufer-USt-ID"), invoice.buyer.vat_id), (tr("Verkäuferadresse elektronisch"), invoice.seller.endpoint),
                          (tr("Käuferadresse elektronisch"), invoice.buyer.endpoint), (tr("Kontakt"), invoice.contact_name),
@@ -307,7 +309,6 @@ def export_zugferd(invoice, path, language="de"):
             result.pdfa_report = check_pdf(temporary, xml)
             result.pdf_sha256 = hashlib.sha256(temporary.read_bytes()).hexdigest()
             result.valid = True
-            target.with_suffix(".validation.json").write_text(json.dumps(asdict(result), ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(temporary, target)
         except Exception as error:
             result.errors.append("PDF-Erzeugung/Prüfung fehlgeschlagen: " + str(error))

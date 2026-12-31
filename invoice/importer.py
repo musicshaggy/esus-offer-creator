@@ -1,6 +1,7 @@
 """Conservative importer for the observed IdoSell table layout."""
 import hashlib
 import re
+from datetime import date
 from pathlib import Path
 
 import pdfplumber
@@ -19,9 +20,11 @@ def match(pattern, text):
 
 
 def amount(text):
-    value = match(r"(-?[\d.]+,\d{2})", text or "")
-    if not value:
+    # Match the complete cell so a grouped amount cannot become only its last group.
+    found = re.fullmatch(r"(-?(?:\d+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:\s+\d{3})+),\d{2})\s*€?", (text or "").strip())
+    if not found:
         raise ImportProblem(f"Betrag nicht erkannt: {text!r}")
+    value = re.sub(r"\s+", "", found.group(1))
     return money(number(value))
 
 
@@ -59,7 +62,6 @@ def import_pdf(path: str) -> Invoice:
     source = Path(path).resolve()
     inv = Invoice(source_file=str(source), source_sha256=hashlib.sha256(source.read_bytes()).hexdigest())
     inv.import_notes = [
-        "Rechnungsdatum aus Lieferdatum übernommen: vom Anwender für dieses IdoSell-Layout bestätigt.",
         "Automatisch übernommene Kontakt- und Länderangaben kontrollieren.",
         "Käuferreferenz bei XRechnung ergänzen; im B2B muss dies keine Leitweg-ID sein.",
         "Nettostückpreise sind aus Positionsnettowert / Menge abgeleitet; prüfen.",
@@ -70,13 +72,36 @@ def import_pdf(path: str) -> Invoice:
     with pdfplumber.open(source) as pdf:
         for index, page in enumerate(pdf.pages):
             text = page.extract_text() or ""
+            tables=page.extract_tables()
             text_parts.append(text)
             if index == 0:
-                if "IdoSell" not in text or "Rechnungsnummer" not in text:
+                proforma_headers=[table for table in tables if table and table[0] and
+                    re.fullmatch(r"\s*Pro\s*forma\s*",table[0][0] or "",re.I)]
+                proforma=bool(proforma_headers)
+                if "IdoSell" not in text or ("Rechnungsnummer" not in text and not proforma):
                     raise ImportProblem("Kein unterstütztes IdoSell-Rechnungslayout erkannt.")
                 inv.number = match(r"\b(FV/\d+/[^\s/]+/\d+)\b", text)
                 inv.delivery_date = match(r"Lieferdatum:\s*(\d{4}-\d{2}-\d{2})", text)
-                inv.issue_date = inv.delivery_date
+                issued=match(r"Ausstellungsdatum:\s*(\d{4}-\d{2}-\d{2})",text)
+                if proforma:
+                    from order_import import suggested_invoice_number
+                    serials={match(r"Bestellungsdokument\s+(\d+)\b",str(cell))
+                             for table in proforma_headers for row in table for cell in row
+                             if cell and "Bestellungsdokument" in str(cell)}-{ "" }
+                    if len(serials)!=1:
+                        raise ImportProblem("Proforma-Bestellnummer nicht eindeutig erkannt.")
+                    inv.source_order=serials.pop()
+                    inv.number=suggested_invoice_number(inv.source_order)
+                    inv.issue_date=date.today().isoformat()
+                    inv.import_notes.extend([
+                        f"Proforma z {issued or 'nieznanej daty'}: import do nowej faktury, a nie wystawiona faktura.",
+                        "Numer RE-DE to propozycja faktury końcowej. Jeżeli faktura już istnieje, użyj jej numeru.",
+                        "Data wystawienia to dzisiejsza data; potwierdź ją i rzeczywistą datę dostawy. Dane płatności pochodzą ze stanu proformy.",
+                    ])
+                else:
+                    inv.issue_date=issued or inv.delivery_date
+                    inv.import_notes.append("Rechnungsdatum aus Ausstellungsdatum übernommen." if issued else
+                        "Rechnungsdatum aus Lieferdatum übernommen: vom Anwender für dieses IdoSell-Layout bestätigt.")
                 inv.sales_date = match(r"Verkaufsdatum:\s*(\d{4}-\d{2}-\d{2})", text)
                 inv.due_date = match(r"Zahlungsfrist:\s*(\d{4}-\d{2}-\d{2})", text)
                 words = page.extract_words()
@@ -112,23 +137,30 @@ def import_pdf(path: str) -> Invoice:
                     inv.import_notes.append("PayPal als Online-Zahlung übernommen; Zahlungsstand bleibt unverändert.")
                 else:
                     inv.import_notes.append("Zahlungsart unter Rechnung → Zahlungsart bestätigen auswählen. Handelskredit bezeichnet keine eindeutige Zahlungsart.")
-            for table in page.extract_tables():
-                if not table or len(table[0]) != 8 or "Bruttopreis" not in (table[0][2] or ""):
+            for table in tables:
+                if not table or len(table[0]) not in (8, 9):
                     continue
+                header = table[0]
+                price_type = (header[2] or "").strip()
+                discount_offset = 1 if len(header) == 9 and "Preisnachlass" in (header[3] or "") else 0
+                if len(header) != 8 + discount_offset or price_type not in ("Bruttopreis", "Nettopreis"):
+                    continue
+                qty_col, net_col, rate_col, tax_col, gross_col = [column + discount_offset for column in (3, 4, 5, 6, 7)]
                 for row in table[1:]:
                     if row[0] and re.fullmatch(r"\d+", row[0].strip()):
-                        qty = match(r"([\d.,]+)\s*Stk\.", row[3] or "")
+                        qty = match(r"([\d.,]+)\s*Stk\.", row[qty_col] or "")
                         if not qty or number(qty) <= 0:
                             raise ImportProblem("Menge oder Einheit nicht unterstützt.")
-                        net = amount(row[4])
+                        net = amount(row[net_col])
                         inv.lines.append(Line(
                             identifier=row[0], description=" ".join((row[1] or "").split()),
                             quantity=str(number(qty)), net_price=str((number(net) / number(qty)).quantize(number("0.00000001"))),
-                            net_amount=net, tax_rate=match(r"([\d.,]+)\s*%", row[5] or ""),
-                            tax_amount=amount(row[6]), gross_amount=amount(row[7]), source_gross_price=amount(row[2]),
+                            net_amount=net, tax_rate=match(r"([\d.,]+)\s*%", row[rate_col] or ""),
+                            tax_amount=amount(row[tax_col]), gross_amount=amount(row[gross_col]),
+                            source_gross_price=amount(row[2]) if price_type == "Bruttopreis" else "",
                         ))
-                    elif row[4] and row[6] and row[7] and "-" in (row[5] or ""):
-                        totals.append((amount(row[4]), amount(row[6]), amount(row[7])))
+                    elif row[net_col] and row[tax_col] and row[gross_col] and "-" in (row[rate_col] or ""):
+                        totals.append((amount(row[net_col]), amount(row[tax_col]), amount(row[gross_col])))
     text = "\n".join(text_parts)
     if not inv.number or not inv.lines or not totals:
         raise ImportProblem("Rechnungsnummer, Positionen oder Summen nicht vollständig erkannt.")
@@ -136,13 +168,16 @@ def import_pdf(path: str) -> Invoice:
     if len(totals) != 1:
         raise ImportProblem("Mehrere Summenblöcke erkannt. Dieses Layout muss separat geprüft werden.")
     inv.net_total, inv.tax_total, inv.gross_total = totals[0]
+    if not inv.delivery_date:
+        inv.delivery_date=date.today().isoformat()
+        inv.import_notes.append("Brak daty dostawy w PDF. Przyjęto dzisiejszą datę zgodnie z wystawianiem faktury w dniu wysyłki; potwierdź lub zmień.")
     for label, target in [("Bezahlt", "paid"), ("Restzahlung", "payable")]:
         value = match(rf"^{label}:\s*([^\n]+)", text)
         if not value:
             raise ImportProblem(f"{label} nicht erkannt.")
         setattr(inv, target, amount(value))
     inv.remarks = match(r"Kundenbemerkungen\s*\n([\s\S]*?)(?=\n[^\n]*\nUnterschrift|\nUnterschrift|\nDokument Nr\.)", text)
-    inv.source_order = match(r"Bestellnummer/Datum\s*\n([^\n]+)", text)
+    inv.source_order = inv.source_order or match(r"Bestellnummer/Datum\s*\n([^\n]+)", text)
     if re.search(r"innergemeinschaft|steuerfreie.*lieferung", inv.remarks, re.I):
         inv.import_notes.append("Hinweis auf innergemeinschaftliche Lieferung gefunden. Steuerfall ausdrücklich bestätigen.")
     if re.search(r"reverse\s*charge|steuerschuldnerschaft", inv.remarks, re.I):

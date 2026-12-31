@@ -96,7 +96,8 @@ class XRechnungTest(unittest.TestCase):
             target = Path(directory) / "invoice.xml"
             result = export_checked(valid_invoice(), target, self.validator)
             self.assertTrue(result.valid, result.summary())
-            report = json.loads(target.with_suffix(".validation.json").read_text(encoding="utf-8"))
+            report = result.to_dict()
+            self.assertFalse(target.with_suffix(".validation.json").exists())
             self.assertTrue(report["valid"])
             self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), report["xml_sha256"])
 

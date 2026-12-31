@@ -2,7 +2,7 @@ import { escapeHtml, money } from "../utils/format.js";
 import { getUserSettings, setUserSettings } from "../state/userSettings.js";
 import { getCompanyFooterLines } from "../i18n/pdfI18n.js";
 import { showToast } from "./toast.js";
-import { buildBusinessDocumentHtml, documentFieldsMarkup } from "../export/document-layout.js";
+import { buildBusinessDocumentHtml, documentFieldsMarkup, germanCountryName, lineMoney, suggestedInvoiceNumber, invoiceDate, invoiceDueDate, confirmedOrderPaid } from "../export/document-layout.js";
 import { resolveModuleVisibility } from "./moduleVisibility.js";
 
 const CLOSED_STATUSES = new Set([
@@ -1766,33 +1766,78 @@ export function buildGermanOrderDocument(order, type, settings = null, overrides
   const amounts = payment.orderCurrency || {};
   const today = new Date();
   const date = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,"0")}-${String(today.getDate()).padStart(2,"0")}`;
-  const rows = pickProducts(order).map((product, index) => ({
-    description: [productDocumentName(product, "de"), pickProductCode(product), pickProductVariant(product)].filter((value) => value && value !== "-").join("\n"),
-    quantity: pickProductQty(product), net: pickProductNet(product), gross: pickProductGross(product),
-    vat: Number(product?.productVat || 0), serials: getProductSerials(order, product, index, settings),
-  }));
-  const addressData = type === "wz" ? pickDeliveryData(order) : pickBillingData(order);
-  const address = type === "wz"
-    ? [addressData.clientDeliveryAddressStreet, [addressData.clientDeliveryAddressZipCode,addressData.clientDeliveryAddressCity].filter(Boolean).join(" "), addressData.clientDeliveryAddressCountryName].filter(Boolean).join("\n")
-    : [addressData.clientStreet, [addressData.clientZipCode,addressData.clientCity].filter(Boolean).join(" "), addressData.clientCountryName].filter(Boolean).join("\n");
+  const errors = [];
+  const products = pickProducts(order);
+  const rows = products.map((product, index) => {
+    const quantity = pickProductQty(product);
+    const net = lineMoney(product.productOrderPriceNet, quantity);
+    let gross = lineMoney(product.productOrderPrice, quantity);
+    const vat = product.productVat === undefined || product.productVat === "" ? null : Number(product.productVat);
+    if (payment.orderWorthCalculateType === "net" && net !== null && vat !== null && Number.isFinite(vat))
+      gross = (Math.round(net * 100) + Math.round(lineMoney(net, vat, 100) * 100)) / 100;
+    if (quantity <= 0 || net === null || gross === null || net < 0 || gross < 0 || vat === null || !Number.isFinite(vat) || vat < 0)
+      errors.push(`Position ${index + 1}: Menge, Bestellpreis oder Steuersatz fehlt. Bitte die Bestelldaten prüfen.`);
+    return {
+      description: [productDocumentName(product, "de"), pickProductCode(product), pickProductVariant(product)].filter(value => value && value !== "-").join("\n"),
+      quantity, netPrice: product.productOrderPriceNet, net: net ?? 0, gross: gross ?? 0,
+      vat, serials: getProductSerials(order, product, index, settings),
+    };
+  });
+  const deliveryData = pickDeliveryData(order);
+  const useDelivery = type === "wz" && Object.keys(deliveryData).length > 0;
+  const addressData = useDelivery ? deliveryData : pickBillingData(order);
+  const address = useDelivery
+    ? [addressData.clientDeliveryAddressStreet, [addressData.clientDeliveryAddressZipCode,addressData.clientDeliveryAddressCity].filter(Boolean).join(" "), germanCountryName(addressData.clientDeliveryAddressCountryName, addressData.clientDeliveryAddressCountryId)].filter(Boolean).join("\n")
+    : [addressData.clientStreet, [addressData.clientZipCode,addressData.clientCity].filter(Boolean).join(" "), germanCountryName(addressData.clientCountryName, addressData.clientCountryId)].filter(Boolean).join("\n");
+  const rates = [...new Set(rows.map(row => row.vat))];
+  const shippingGross = lineMoney(amounts.orderDeliveryCost);
+  const hasShipping = shippingGross !== null && shippingGross !== 0;
+  const shippingVat = rates.length === 1 && rates[0] !== null ? rates[0] : "";
+  const shippingNet = hasShipping && shippingVat !== "" ? lineMoney(shippingGross, 100, 100 + shippingVat) : "";
   const defaults = {
-    number: type === "wz" ? String(order?.orderSerialNumber ?? "").trim() : String(order?.orderId || ""), date,
-    deliveryDate: String(order?.orderDetails?.orderDispatchDate || "").slice(0,10),
+    number: type === "invoice" ? suggestedInvoiceNumber(order?.orderSerialNumber) : type === "wz" ? String(order?.orderSerialNumber ?? "").trim() : String(order?.orderId || ""), date,
+    deliveryDate: invoiceDate(order?.orderDetails?.orderDispatchDate) || date,
     expectedDate: String(order?.orderDetails?.dispatch?.estimatedDeliveryDate || "").slice(0,10),
-    reference: "", recipient: type === "wz" ? pickDeliveryName(order) || pickBillingName(order) : pickBillingName(order),
-    address: address || (type === "wz" ? pickBillingAddress(order) : pickDeliveryAddress(order)),
+    reference: "", recipient: useDelivery ? pickDeliveryName(order) : pickBillingName(order),
+    address,
     contact: settings?.profile?.fullName || "", servicePeriod: "",
+    hasShipping, shippingNet, shippingVat,
     payment: payment.orderPaymentType ? (payment.orderPaymentType === "tradecredit" ? "Kauf auf Rechnung" : formatPaymentTypeI18n(payment.orderPaymentType,"de")) : "",
     notes: String(order?.orderDetails?.clientNoteToOrder || ""),
   };
   const values = { ...defaults, ...overrides };
   if (type === "wz") values.number = defaults.number; // IdoSell order number is authoritative.
-  const dueDate = values.date && payment.orderPaymentDays ? addDaysToDateString(values.date,payment.orderPaymentDays,"de").split(".").reverse().join("-") : "";
-  return { ...values, type, rows, buyerVatId: pickClientTaxId(order),
-    net: rows.reduce((sum,row) => sum+row.net,0), tax: rows.reduce((sum,row) => sum+row.gross-row.net,0),
+  if (type === "invoice" && values.number === String(order?.orderId || "") && values.number)
+    values.number = defaults.number; // Replace only the old login-based default, not real invoice numbers.
+  const dueDate = invoiceDueDate(values.date,payment.orderPaymentDays);
+  if (type === "invoice" && !invoiceDate(values.deliveryDate))
+    errors.push("Lieferdatum fehlt oder ist ungültig. Tatsächlichen Versandbeginn bestätigen; Rechnungsdatum allein genügt nicht.");
+  if (type === "invoice" && !String(values.number || "").trim())
+    errors.push("Rechnungsnummer fehlt. Die IdoSell-Bestellnummer muss vorhanden sein oder eine bestehende Rechnungsnummer angegeben werden.");
+  if (type !== "wz") {
+    if (hasShipping) {
+      const net = lineMoney(values.shippingNet);
+      const vat = values.shippingVat === "" ? null : Number(values.shippingVat);
+      if (net === null || net < 0 || vat === null || !Number.isFinite(vat) || vat < 0)
+        errors.push("Versandkosten: Nettobetrag und Steuersatz prüfen und in den Dokumentangaben ergänzen.");
+      else if (lineMoney(net, 100 + vat, 100) !== shippingGross)
+        errors.push("Versandkosten: Netto und Steuersatz ergeben nicht den IdoSell-Bruttobetrag. Bitte die Quellbeträge klären.");
+      else rows.push({description:["Versandkosten",order?.orderDetails?.dispatch?.courierName].filter(Boolean).join(" "), quantity:1, netPrice:net, net, gross:shippingGross, vat});
+    }
+    if (!products.length) errors.push("Keine Warenpositionen vorhanden.");
+    const cents = value => Math.round(value * 100);
+    const productsGross = rows.slice(0, products.length).reduce((sum, row) => sum + cents(row.gross), 0);
+    if (amounts.orderProductsCost == null || productsGross !== cents(Number(amounts.orderProductsCost)))
+      errors.push("Die Summe der Warenpositionen stimmt nicht mit IdoSell überein. Bestellpreise, Mengen und Rabatte prüfen.");
+  }
+  const paid=confirmedOrderPaid(order?.orderDetails?.prepaids,summary.currency);
+  const payable=paid !== null && paid<=summary.totalValue ? (Math.round(summary.totalValue*100)-Math.round(paid*100))/100 : null;
+  return { ...values, type, rows, errors, paid, payable, buyerVatId: type === "invoice" ? pickClientTaxId(order) : "",
+    net: rows.reduce((sum,row) => sum+Math.round(row.net*100),0)/100,
+    tax: rows.reduce((sum,row) => sum+Math.round(row.gross*100)-Math.round(row.net*100),0)/100,
     gross: summary.totalValue,
     dueDate: Object.prototype.hasOwnProperty.call(overrides,"dueDate") ? overrides.dueDate : dueDate,
-    charges: [["Versand",Number(amounts.orderDeliveryCost||0)], ["Zahlungsgebühr",Number(amounts.orderPayformCost||0)], ["Versicherung",Number(amounts.orderInsuranceCost||0)]],
+    charges: [["Zahlungsgebühr",Number(amounts.orderPayformCost||0)], ["Versicherung",Number(amounts.orderInsuranceCost||0)]],
     money: (value) => formatMoney(value, summary.currency, "de"),
     formatDate: (value) => /^\d{4}-\d{2}-\d{2}/.test(String(value)) ? formatDateForDocument(value,"de") : value,
   };
@@ -2030,9 +2075,9 @@ export function initIaiOrdersPanel({ onAvailabilityChange } = {}) {
   }
 
   // BEGIN document product languages
-  async function ensureProductTexts(order) {
-    if (currentLang !== "de") return;
-    const language=currentLang;
+  async function ensureProductTexts(order, documentLanguage) {
+    const language=documentLanguage || currentLang;
+    if (language !== "de") return;
     const products=pickProducts(order), ids=[...new Set(products.map(p=>String(p.productId || "")).filter(id=>/^\d+$/.test(id)))];
     let unavailable=products.some(p=>!/^\d+$/.test(String(p.productId || "")));
     try {
@@ -2045,7 +2090,7 @@ export function initIaiOrdersPanel({ onAvailabilityChange } = {}) {
         }
       }
     } catch(error) { unavailable=true; console.warn("Product language lookup failed",error); }
-    if(language!==currentLang) return ensureProductTexts(order);
+    if(!documentLanguage && language!==currentLang) return ensureProductTexts(order);
     if(unavailable) showToast(currentLang==="de" ? "Einige Produktübersetzungen fehlen oder konnten nicht geladen werden. Originaltexte bleiben erhalten." : currentLang==="pl" ? "Brak części tłumaczeń produktów lub błąd pobierania. Zachowano oryginalne nazwy." : "Some product translations are unavailable. Original names are retained.",{type:"warning",ms:6000});
   }
   // END document product languages
@@ -2401,9 +2446,9 @@ export function initIaiOrdersPanel({ onAvailabilityChange } = {}) {
       invoiceButton.disabled = true;
       try {
         await documentSave;
-        await ensureProductTexts(order);
+        await ensureProductTexts(order,"de");
         const accepted = await new Promise(resolve => window.dispatchEvent(new CustomEvent("esus:invoice-from-order", {
-          detail:{order:{...order,productsResults:pickProducts(order)},language:currentLang,
+          detail:{order:{...order,productsResults:pickProducts(order)},documentLanguage:"de",
             purchaseOrder:documentOverrides(order,"wz").reference || "",resolve}
         })));
         if (accepted) closePreview();
@@ -2480,13 +2525,14 @@ export function initIaiOrdersPanel({ onAvailabilityChange } = {}) {
 
       await ensureProductTexts(order); // document product languages
       const html = buildDocumentHtmlForType(order, normalizedType);
+      let title = `${docLabel} ${order?.orderId || ""}`.trim();
       if (currentLang === "de") {
         const data = buildGermanOrderDocument(order,normalizedType,lastSettings,documentOverrides(order,normalizedType));
+        if (normalizedType === "invoice") title = `Rechnung ${data.number}`;
         if ([data.number,data.date,data.recipient,data.address].some((value) => !String(value || "").trim())) {
           throw new Error("Dokumentnummer, Dokumentdatum, Empfänger und Anschrift müssen ausgefüllt sein.");
         }
       }
-      const title = `${docLabel} ${order?.orderId || ""}`.trim();
       openDocumentPopup(html, title, currentLang);
     } catch (error) {
       console.error(error);
@@ -2607,8 +2653,19 @@ export function initIaiOrdersPanel({ onAvailabilityChange } = {}) {
   modalBody?.addEventListener("change", (event) => {
     const field = event.target;
     if (!field.matches?.("[data-document-field]") || !previewOrder) return;
-    void persistDocumentFields(previewOrder, field.dataset.documentType, {
+    const order=previewOrder, type=field.dataset.documentType, card=field.closest(".iaiOrdersDetailCard");
+    void persistDocumentFields(order, type, {
       [field.dataset.documentField]: field.value,
+    }).then(() => {
+      if (!card?.isConnected) return;
+      const values=buildGermanOrderDocument(order,type,lastSettings,documentOverrides(order,type));
+      const errors=card.querySelector("[data-document-errors]");
+      errors.textContent=values.errors.join("\n");
+      errors.hidden=!values.errors.length;
+      if (field.dataset.documentField==="date") {
+        const due=card.querySelector('[data-document-field="dueDate"]');
+        if (due) due.value=values.dueDate;
+      }
     }).catch((error) => showToast(String(error.message || error), {type:"error"}));
   });
   modalGenerate?.addEventListener("click", () => {

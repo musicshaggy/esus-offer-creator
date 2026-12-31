@@ -48,6 +48,24 @@ class ZugferdTest(unittest.TestCase):
         self.assertIn("Online",payment_caption(inv))
         self.assertEqual("Handelskredit",inv.payment_text)
 
+    def test_due_date_is_part_of_payment_line_without_changing_xml(self):
+        from pdf_layout import payment_line
+        from io import BytesIO
+        from pypdf import PdfReader
+        from zugferd import render_invoice
+        inv=valid_invoice();inv.payment_text="Handelskredit"
+        before=build_cii(inv)
+        for language in ("de","en","pl","hu"):
+            text="\n".join(page.extract_text() for page in PdfReader(BytesIO(render_invoice(inv,language))).pages)
+            self.assertIn(payment_line(inv,language),text)
+        self.assertEqual("Zahlung: Kauf auf Rechnung – fällig am 21.10.2026",payment_line(inv))
+        self.assertEqual(before,build_cii(inv))
+        inv.paid,inv.payable=inv.gross_total,"0.00"
+        self.assertNotIn("fällig",payment_line(inv))
+        inv.payment_code,inv.payment_text="",""
+        inv.paid,inv.payable="0.00",inv.gross_total
+        self.assertEqual("Fällig am: 21.10.2026",payment_line(inv))
+
     def test_shipping_pdf_passes_pdfa_and_keeps_original_xml_notes(self):
         from pypdf import PdfReader
         inv=valid_invoice();inv.lines[0].description="Versandkosten DPD"
@@ -84,6 +102,13 @@ class ZugferdTest(unittest.TestCase):
                 self.assertNotIn(hidden, visible)
             self.assertNotIn("DE", visible.splitlines())
             self.assertEqual(1, visible.count(inv.buyer.vat_id))
+            self.assertIn("Ihre USt-IdNr.:",visible)
+            positions = []
+            def locate(text, cm, tm, font, size):
+                if inv.buyer.vat_id in text:
+                    positions.append(cm[4]+tm[4])
+            reader.pages[0].extract_text(visitor_text=locate)
+            self.assertTrue(positions and all(x > 350 for x in positions),positions)
             self.assertIn(inv.buyer.vat_id, visible[:visible.index("Sehr geehrte")])
             self.assertEqual(expected_xml, list(reader.attachments["factur-x.xml"])[0])
 
@@ -175,6 +200,8 @@ class ZugferdTest(unittest.TestCase):
         from pypdf import PdfReader
         inv = valid_invoice()
         inv.payment_code, inv.paid, inv.payable = "68", inv.gross_total, "0.00"
+        inv.payment_text="PayPal"
+        inv.delivery_street,inv.delivery_postcode,inv.delivery_city,inv.delivery_country = "Andere Straße 42","91126","Schwabach","DE"
         inv.buyer_reference = ""
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
             target = Path(directory) / "invoice.pdf"
@@ -183,14 +210,23 @@ class ZugferdTest(unittest.TestCase):
             reader = PdfReader(target)
             xml = list(reader.attachments["factur-x.xml"])[0]
             self.assertEqual(build_cii(inv), xml)
+            self.assertIn("Andere Straße 42".encode("utf-8"),xml)
             self.assertIn("Offener Zahlbetrag", reader.pages[0].extract_text())
-            report = json.loads(target.with_suffix(".validation.json").read_text(encoding="utf-8"))
+            pdf_text=reader.pages[0].extract_text()
+            self.assertIn("PayPal – bereits bezahlt",pdf_text)
+            self.assertNotIn("Fällig am:",pdf_text)
+            self.assertNotIn("Lieferadresse:",pdf_text)
+            self.assertNotIn("Andere Straße 42",pdf_text)
+            self.assertIn("Ihr ESUS IT Team",pdf_text)
+            from dataclasses import asdict
+            report = asdict(result)
+            self.assertFalse(target.with_suffix(".validation.json").exists())
             self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), report["pdf_sha256"])
             self.assertIn('isCompliant="true"', report["pdfa_report"])
 
     def test_intra_community_delivery_has_no_invented_recipient_name(self):
         inv = valid_invoice()
-        inv.tax_case, inv.tax_reason = "Innergemeinschaftliche Lieferung", "Steuerfreie innergemeinschaftliche Lieferung"
+        inv.tax_case, inv.tax_reason = "Innergemeinschaftliche Lieferung", "Steuerfreie innergemeinschaftliche Lieferung gemäß § 4 Nr. 1 Buchst. b i. V. m. § 6a UStG."
         inv.buyer.country = inv.delivery_country = "PL"
         inv.buyer.vat_id, inv.delivery_city, inv.delivery_postcode = "PL1234567890", "Warszawa", "00-001"
         inv.tax_total, inv.gross_total, inv.payable = "0.00", inv.net_total, inv.net_total
@@ -207,6 +243,21 @@ class ZugferdTest(unittest.TestCase):
         self.assertEqual({"0"}, {node.text for node in root.findall(".//" + ram + "RateApplicablePercent")})
         self.assertEqual("VATEX-EU-IC", root.findtext(".//" + ram + "ExemptionReasonCode"))
         self.assertEqual(inv.tax_reason, root.findtext(".//" + ram + "ExemptionReason"))
+        from io import BytesIO
+        from pypdf import PdfReader
+        from zugferd import render_invoice
+        for language in ("de","en","pl","hu"):
+            text="\n".join(page.extract_text() for page in PdfReader(BytesIO(render_invoice(inv,language))).pages)
+            self.assertEqual(1,text.count("Steuerfreie innergemeinschaftliche Lieferung"))
+
+    def test_german_company_header_is_black(self):
+        from io import BytesIO
+        import pdfplumber
+        from zugferd import render_invoice
+        with pdfplumber.open(BytesIO(render_invoice(valid_invoice(),"de"))) as pdf:
+            chars=[char for char in pdf.pages[0].chars if char['x0']>340 and char['top']<100 and char['text'].strip()]
+            self.assertTrue(chars)
+            self.assertTrue(all(char['non_stroking_color'] in (0,(0,0,0)) for char in chars))
 
     def test_pdfa_failure_preserves_existing_export(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:

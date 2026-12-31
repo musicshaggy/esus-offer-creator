@@ -64,9 +64,37 @@ def invoice_notes(invoice):
 
 
 def payment_caption(invoice):
+    if invoice.payment_code=="68" and invoice.payment_text.strip().casefold() in ("paypal","klarna"):
+        return {"paypal":"PayPal","klarna":"Klarna"}[invoice.payment_text.strip().casefold()]
+    if invoice.payment_code=="30" and invoice.payment_text.strip()=="Vorkasse (Überweisung)":
+        return invoice.payment_text.strip()
     if invoice.payment_text.strip().casefold() == "handelskredit" and invoice.payment_code in ("", "30", "58"):
         return "Kauf auf Rechnung"
     return PAYMENT_LABELS.get(invoice.payment_code, invoice.payment_text.strip())
+
+
+def exemption_caption(invoice, prefix="Steuerfreie innergemeinschaftliche Lieferung: "):
+    reason=invoice.tax_reason.strip()
+    if " ".join(reason.split()).casefold().startswith("steuerfreie innergemeinschaftliche lieferung"):
+        return reason
+    return prefix+reason
+
+
+def payment_line(invoice, language="de"):
+    from datetime import date
+    from invoice_i18n import translator
+    tr=translator(language)
+    caption=tr(payment_caption(invoice))
+    if caption and number(invoice.paid or "0")>0 and number(invoice.payable or "0")==0:
+        caption+=" – "+tr("Abwicklung über Klarna" if caption=="Klarna" else "bereits bezahlt")
+    line=tr("Zahlung")+": "+caption if caption else ""
+    if invoice.due_date and number(invoice.payable or "0")>0:
+        try:
+            due=date.fromisoformat(invoice.due_date).strftime("%d.%m.%Y")
+        except ValueError:
+            due=invoice.due_date
+        line+=(" – "+tr("fällig am")+" " if line else tr("Fällig am")+": ")+due
+    return line
 
 
 def tracking_font():
@@ -157,15 +185,13 @@ def render_invoice_body(invoice, money_label, price_label):
     recipient = Paragraph(escape(invoice.buyer.name) + "<br/>" + escape("\n".join([invoice.buyer.street,
                              f"{invoice.buyer.postcode} {invoice.buyer.city}"])).replace("\n","<br/>"), recipient_style)
     recipient_content=[recipient]
-    if invoice.buyer.vat_id:
-        recipient_content.append(p("USt-IdNr.: " + invoice.buyer.vat_id,recipient_style))
     recipient_table=Table([[recipient_content]],colWidths=[75*mm],hAlign="LEFT")
     recipient_table.setStyle(TableStyle([("LEFTPADDING",(0,0),(-1,-1),0),("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),("BOTTOMPADDING",(0,0),(-1,-1),0)]))
     meta_right = ParagraphStyle("metadata-right",parent=recipient_style,alignment=TA_RIGHT)
     meta = [[p("Rechnungsnr.:",recipient_style),p(invoice.number,meta_right)],
             [p("Rechnungsdatum:",recipient_style),p(date(invoice.issue_date),meta_right)]]
-    if invoice.due_date: meta.append([p("Fällig am:",recipient_style),p(date(invoice.due_date),meta_right)])
-    if invoice.delivery_date: meta.append([p("Leistungsdatum:",recipient_style),p(date(invoice.delivery_date),meta_right)])
+    if invoice.delivery_date: meta.append([p("Lieferdatum:",recipient_style),p(date(invoice.delivery_date),meta_right)])
+    if invoice.buyer.vat_id: meta.append([p("Ihre USt-IdNr.:",recipient_style),p(invoice.buyer.vat_id,meta_right)])
     meta_table = Table(meta,colWidths=[31*mm,34*mm])
     meta_table.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),0),
                                    ("RIGHTPADDING",(0,0),(-1,-1),0),("TOPPADDING",(0,0),(-1,-1),0),
@@ -178,9 +204,6 @@ def render_invoice_body(invoice, money_label, price_label):
                   p("vielen Dank für Ihr Vertrauen. Hiermit stellen wir Ihnen die folgenden Leistungen in Rechnung."),Spacer(1,8*mm)])
     for label, value in [("Käufer-Bestellnummer",invoice.purchase_order),("Lieferantennummer",invoice.supplier_number)]:
         if value: story.extend([p(f"{label}: {value}"),Spacer(1,2*mm)])
-    if invoice.delivery_country:
-        story.extend([p("Lieferadresse: " + " · ".join(filter(None,[invoice.delivery_street,
-            f"{invoice.delivery_postcode} {invoice.delivery_city}",invoice.delivery_country]))),Spacer(1,2*mm)])
     table_body = ParagraphStyle("table-body",parent=normal,fontSize=9,leading=11.5)
     table_right = ParagraphStyle("table-right",parent=table_body,alignment=TA_RIGHT)
     table_center = ParagraphStyle("table-center",parent=table_body,alignment=TA_CENTER)
@@ -215,13 +238,13 @@ def render_invoice_body(invoice, money_label, price_label):
     total_table.setStyle(TableStyle([("LINEABOVE",(0,-1),(-1,-1),1,blue),("TOPPADDING",(0,0),(-1,-1),3),
                                     ("BOTTOMPADDING",(0,0),(-1,-1),3),("LEFTPADDING",(0,0),(-1,-1),0)]))
     story.extend([KeepTogether(total_table),Spacer(1,6*mm)])
-    payment = payment_caption(invoice)
-    if payment: story.extend([p("Zahlung: " + payment),Spacer(1,4*mm)])
+    payment = payment_line(invoice)
+    if payment: story.extend([p(payment),Spacer(1,4*mm)])
     if invoice.tax_case=="Innergemeinschaftliche Lieferung":
-        story.extend([p("Steuerfreie innergemeinschaftliche Lieferung: "+invoice.tax_reason),Spacer(1,2*mm)])
+        story.extend([p(exemption_caption(invoice)),Spacer(1,2*mm)])
     if remarks: story.extend([p("Kundenbemerkungen",bold),p(remarks),Spacer(1,4*mm)])
     story.extend([p("Bei Fragen stehen wir Ihnen jederzeit gerne zur Verfügung."),Spacer(1,2*mm),
-                  KeepTogether([p("Mit freundlichen Grüßen"),p(invoice.contact_name)])])
+                  KeepTogether([p("Mit freundlichen Grüßen"),p("Ihr ESUS IT Team")])])
 
     class NumberedCanvas(canvas.Canvas):
         def __init__(self,*args,**kwargs):
@@ -238,6 +261,7 @@ def render_invoice_body(invoice, money_label, price_label):
                 self.setFillColor(blue);self.rect(0,291*mm,210*mm,6*mm,fill=1,stroke=0)
                 if self._pageNumber==1:
                     self.drawImage(str(source / "logo_1_big.png"),20*mm,267*mm,width=48*mm,height=14*mm,preserveAspectRatio=True,mask="auto")
+                    self.setFillColor(colors.black)
                     self.setFont("EsusInterBold",14);self.drawRightString(195*mm,277*mm,company["name"])
                     self.setFont("EsusInterBold",9);self.drawRightString(195*mm,271*mm,company["street"])
                     self.drawRightString(195*mm,266*mm,company["city"])

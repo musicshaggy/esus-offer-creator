@@ -5,6 +5,9 @@ import {
   translateDiagnostic,
   errorText,
   validationMessage,
+  displayInvoiceDate,
+  parseInvoiceDate,
+  suggestedTaxReason,
 } from "./invoice-ui-pl.js";
 import { getUserSettings } from "./state/userSettings.js";
 import { resolveModuleVisibility } from "./ui/moduleVisibility.js";
@@ -22,7 +25,7 @@ const partyFields = [
 const generalFields = [
   ["number", "Numer faktury"],
   ["issue_date", "Data wystawienia"],
-  ["delivery_date", "Data dostawy"],
+  ["delivery_date", "Data dostawy / wykonania"],
   ["sales_date", "Data sprzedaży (źródło)"],
   ["due_date", "Termin płatności"],
   ["currency", "Waluta"],
@@ -39,6 +42,7 @@ const generalFields = [
   ["paid", "Kwota zapłacona"],
   ["payable", "Pozostało do zapłaty"],
 ];
+const dateFields = new Set(["issue_date", "delivery_date", "sales_date", "due_date"]);
 const lineFields = [
   ["identifier", "Nr"],
   ["description", "Opis"],
@@ -72,9 +76,9 @@ root.hidden = true;
 root.lang = "pl";
 root.innerHTML = `
 <div class="invoice-heading">
-  <div><h1>E-faktury (DE)</h1><p>Zaimportuj PDF lub zamówienie IdoSell, sprawdź dane i wyeksportuj zweryfikowaną niemiecką e-fakturę.</p></div>
+  <div><h1>E-faktury (DE)</h1><p>Zaimportuj fakturę/proformę PDF lub zamówienie IdoSell, sprawdź dane i wyeksportuj zweryfikowaną niemiecką e-fakturę.</p></div>
   <div class="invoice-output">
-    <label>Format eksportu<select data-invoice-control="invoiceTarget"><option>XRechnung</option><option>ZUGFeRD EN16931</option></select></label>
+    <label>Format eksportu<select data-invoice-control="invoiceTarget"><option>XRechnung</option><option selected>ZUGFeRD EN16931</option></select></label>
     <label>Język dokumentu PDF<select data-invoice-control="invoiceLanguage"><option value="de">Niemiecki</option><option value="en">Angielski</option><option value="pl">Polski</option><option value="hu">Węgierski</option></select></label>
   </div>
 </div>
@@ -90,7 +94,7 @@ root.innerHTML = `
 <div class="invoice-layout">
   <aside class="card invoice-preview">
     <div class="invoice-preview-actions"><button class="secondary" id="invoicePrev" aria-label="Poprzednia strona PDF">◀</button><span id="invoicePage">Oryginalny PDF</span><button class="secondary" id="invoiceNext" aria-label="Następna strona PDF">▶</button></div>
-    <p id="invoicePreviewHint">Zaimportuj PDF, aby porównać dane z oryginalną fakturą.</p>
+    <p id="invoicePreviewHint">Zaimportuj PDF, aby porównać dane z oryginalną fakturą lub proformą.</p>
     <img id="invoicePreviewImage" alt="Oryginalna faktura" hidden>
   </aside>
   <div class="card invoice-editor">
@@ -219,7 +223,7 @@ function field(key, title, parent) {
           ["", "Wybierz metodę"],
           ["30", "Przelew bankowy"],
           ["58", "Przelew SEPA"],
-          ["68", "Płatność online (PayPal)"],
+          ["68", "Płatność online (PayPal / Klarna)"],
           ["10", "Gotówka"],
         ]
       : key === "tax_case"
@@ -242,6 +246,13 @@ function field(key, title, parent) {
       control.append(option);
     }
   control.dataset.field = key;
+  if (dateFields.has(key)) {
+    control.placeholder = "DD.MM.RRRR";
+    control.title = "DD.MM.RRRR, np. 31.12.2026";
+    control.addEventListener("blur", () => {
+      control.value = displayInvoiceDate(value(key));
+    });
+  }
   if (
     ["payment_text", "payment_code", "remarks", "line.description"].includes(
       key,
@@ -252,7 +263,11 @@ function field(key, title, parent) {
     if (!invoice) return;
     if (key.startsWith("line."))
       invoice.lines[selectedLine][key.slice(5)] = control.value;
-    else assign(key, control.value);
+    else assign(key, dateFields.has(key) ? parseInvoiceDate(control.value) : control.value);
+    if (key === "tax_case") {
+      invoice.tax_reason = suggestedTaxReason(invoice.tax_case, invoice.tax_reason);
+      root.querySelector('[data-field="tax_reason"]').value = invoice.tax_reason;
+    }
     dirty = true;
     revision++;
     refreshMissingFields();
@@ -454,7 +469,7 @@ for (const [id, title, fields] of groups) {
   if (id === "tax") {
     const hint = document.createElement("p");
     hint.textContent =
-      "Sprawdź sposób opodatkowania. Wybór nie zmienia automatycznie żadnych kwot.";
+      "Sprawdź sposób opodatkowania. Wybór nie zmienia automatycznie żadnych kwot. Dostawa wewnątrzwspólnotowa wymaga spełnienia warunków zwolnienia, w tym ważnego numeru VAT UE nabywcy. Tekst uzasadnienia możesz edytować.";
     panel.append(hint);
   }
 }
@@ -473,9 +488,15 @@ function fillLine() {
   refreshMissingFields();
 }
 function fill() {
+  const reason = suggestedTaxReason(invoice.tax_case, invoice.tax_reason);
+  if (reason !== invoice.tax_reason) {
+    invoice.tax_reason = reason;
+    dirty = true;
+    revision++;
+  }
   for (const control of root.querySelectorAll("[data-field]"))
     if (!control.dataset.field.startsWith("line."))
-      control.value = value(control.dataset.field);
+      control.value = dateFields.has(control.dataset.field) ? displayInvoiceDate(value(control.dataset.field)) : value(control.dataset.field);
   const select = $("invoiceLineSelect");
   select.replaceChildren();
   invoice.lines.forEach((line, index) => {
@@ -646,7 +667,7 @@ async function preview() {
     $("invoicePreviewHint").hidden = false;
     $("invoicePreviewHint").textContent = invoice?.source_order
       ? `Źródło: zamówienie IdoSell ${invoice.source_order}. Brak oryginalnego PDF. Sprawdź pozycje i sumy z zamówieniem.`
-      : "Zaimportuj PDF, aby porównać dane z oryginalną fakturą.";
+      : "Zaimportuj PDF, aby porównać dane z oryginalną fakturą lub proformą.";
     $("invoicePage").textContent = invoice?.source_order ? "Zamówienie IdoSell" : "Oryginalny PDF";
     $("invoicePrev").disabled = true;
     $("invoiceNext").disabled = true;
@@ -708,7 +729,7 @@ async function action(name) {
       page = 0;
       fill();
       await preview();
-      status("Faktura została wczytana. Sprawdź dane i sposób opodatkowania.");
+      status("Dokument został wczytany. Sprawdź dane i sposób opodatkowania przed eksportem.");
     } else if (name === "saveDraft") {
       dirty = false;
       status("Zapisano wersję roboczą: " + result.path);
@@ -789,7 +810,7 @@ $("invoiceTarget").addEventListener("change", () => {
   scheduleRequirements();
   $("invoiceLanguage").disabled = target() === "XRechnung";
 });
-$("invoiceLanguage").disabled = true;
+$("invoiceLanguage").disabled = target() === "XRechnung";
 const invoiceEntry = document.createElement("button");
 invoiceEntry.id = "btnOffersInvoices";
 invoiceEntry.className = "secondary offers-header-action";
@@ -889,7 +910,7 @@ async function initialize() {
   try {
     invoice = await window.invoiceAPI.request({ action: "defaults" });
     fill();
-    status("Dane sprzedawcy są uzupełnione. Zaimportuj fakturę IdoSell.");
+    status("Dane sprzedawcy są uzupełnione. Zaimportuj fakturę lub proformę IdoSell.");
   } catch (error) {
     status(errorText(error), true);
   } finally { busy = false; }
@@ -902,13 +923,15 @@ window.addEventListener("esus:invoice-from-order", async (event) => {
   busy = true;
   let accepted = false;
   try {
+    // This is the German e-invoice module. UI language is not document language.
+    const language=["de","en","pl","hu"].includes(request.documentLanguage) ? request.documentLanguage : "de";
     const result = await window.invoiceAPI.request({action:"importOrder",order:request.order,
-      language:request.language,purchaseOrder:request.purchaseOrder || ""});
+      language,purchaseOrder:request.purchaseOrder || ""});
     invoice = result;
     revision++;
     dirty = true;
     page = 0;
-    $("invoiceLanguage").value = ["de","en","pl","hu"].includes(request.language) ? request.language : "de";
+    $("invoiceLanguage").value = language;
     fill();
     activate("general");
     await preview();

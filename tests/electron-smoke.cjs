@@ -32,15 +32,23 @@ fs.writeFileSync(
     },
   }),
 );
+let importPdfPath=process.env.ESUS_TEST_PDF || path.join(app.getPath("downloads"), "FV_8_DE_2610.pdf");
 dialog.showOpenDialog = async () => ({
   canceled: false,
-  filePaths: [process.env.ESUS_TEST_PDF || path.join(app.getPath("downloads"), "FV_8_DE_2610.pdf")],
+  filePaths: [importPdfPath],
 });
 dialog.showSaveDialog = async (_parent, options) => ({
   canceled: false,
   filePath: path.join(testData, options.defaultPath),
 });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitForRenderer(win, expression) {
+  for (let attempt=0;attempt<100;attempt++) {
+    if (await win.webContents.executeJavaScript(expression)) return;
+    await wait(100);
+  }
+  throw new Error('Renderer condition timed out: '+expression);
+}
 app.whenReady().then(async () => {
   try {
     session.defaultSession.webRequest.onBeforeRequest(
@@ -97,6 +105,10 @@ app.whenReady().then(async () => {
       ),
       "verkauf@esus-it.de",
     );
+    assert.deepEqual(await win.webContents.executeJavaScript(`({target:document.querySelector('[data-invoice-control=invoiceTarget]').value,languageDisabled:document.querySelector('[data-invoice-control=invoiceLanguage]').disabled})`),
+      {target:'ZUGFeRD EN16931',languageDisabled:false});
+    // Keep the existing XRechnung-specific checks below explicit.
+    await win.webContents.executeJavaScript(`{const target=document.querySelector('[data-invoice-control=invoiceTarget]');target.value='XRechnung';target.dispatchEvent(new Event('change'));}`);
     await win.webContents.executeJavaScript(
       `document.querySelector('[data-action="import"]').click()`,
     );
@@ -104,7 +116,7 @@ app.whenReady().then(async () => {
       await wait(300);
       if (
         await win.webContents.executeJavaScript(
-          `document.querySelector('#invoiceStatus').textContent.includes('Faktura została wczytana')`,
+          `document.querySelector('#invoiceStatus').textContent.includes('Dokument został wczytany')`,
         )
       )
         break;
@@ -181,6 +193,32 @@ app.whenReady().then(async () => {
     assert.equal(emptyFields.zero, null);
     assert.equal(emptyFields.missingCount, 2);
     assert.ok(emptyFields.notesCount > 0);
+    // Display and manual entry use dots; bridge payloads retain ISO dates.
+    const dateEntry=await win.webContents.executeJavaScript(`(() => {
+      const input=document.querySelector('[data-field="delivery_date"]');
+      const original=input.value;
+      input.value='30.12.2026';input.dispatchEvent(new Event('input',{bubbles:true}));
+      const result={placeholder:input.placeholder,display:input.value};
+      input.value=original;input.dispatchEvent(new Event('input',{bubbles:true}));
+      return result;
+    })()`);
+    assert.deepEqual(dateEntry,{placeholder:'DD.MM.RRRR',display:'30.12.2026'});
+    const taxSuggestion=await win.webContents.executeJavaScript(`(async()=>{
+      const {intraCommunityReason}=await import('./app/invoice-ui-pl.js');
+      const tax=document.querySelector('[data-field="tax_case"]');
+      const reason=document.querySelector('[data-field="tax_reason"]');
+      const previousTax=tax.value,previousReason=reason.value;
+      const set=(input,text)=>{input.value=text;input.dispatchEvent(new Event('input',{bubbles:true}));};
+      set(tax,'Innergemeinschaftliche Lieferung');
+      const filled=reason.value===intraCommunityReason;
+      set(tax,'19 % Deutschland');const cleared=reason.value==='';
+      set(tax,'Innergemeinschaftliche Lieferung');set(reason,'Eigene Begründung');
+      set(tax,'19 % Deutschland');set(tax,'Innergemeinschaftliche Lieferung');
+      const preserved=reason.value==='Eigene Begründung';
+      set(tax,previousTax);set(reason,previousReason);
+      return {filled,cleared,preserved};
+    })()`);
+    assert.deepEqual(taxSuggestion,{filled:true,cleared:true,preserved:true});
     await win.webContents.executeJavaScript(
       `document.querySelector('#invoiceTab-report').click();document.querySelector('#invoiceWorkspace').scrollTop=0`,
     );
@@ -265,6 +303,7 @@ app.whenReady().then(async () => {
     await win.webContents.executeJavaScript(
       `document.querySelector('#invoiceWorkspace').scrollTop=0`,
     );
+    await win.webContents.executeJavaScript(`{const field=document.querySelector('[data-field="remarks"]');field.value+=' UI edit test';field.dispatchEvent(new Event('input',{bubbles:true}));}`);
     const before = await win.webContents.executeJavaScript(
       `document.querySelector('[data-field="number"]').value`,
     );
@@ -299,8 +338,18 @@ app.whenReady().then(async () => {
       path.join(__dirname, "offers-ui.png"),
       (await win.webContents.capturePage()).toPNG(),
     );
+    await win.webContents.executeJavaScript(`document.querySelector('#btnOffersInvoices').click()`);
+    for (let i=0;i<100;i++) {
+      await wait(100);
+      if (await win.webContents.executeJavaScript(`!document.querySelector('[data-action="import"]').disabled && !!document.querySelector('[data-field="seller.endpoint"]').value && document.querySelector('[data-field="number"]').value===''`)) break;
+    }
+    await win.webContents.executeJavaScript(`document.querySelector('[data-action="import"]').click()`);
+    for (let i=0;i<100;i++) {
+      await wait(100);
+      if (await win.webContents.executeJavaScript(`!document.querySelector('[data-action="import"]').disabled && document.querySelector('[data-field="number"]').value==='FV/8/DE/2610'`)) break;
+    }
     await win.webContents.executeJavaScript(
-      `document.querySelector('#btnOffersInvoices').click();for(const [field,text] of [['buyer_reference','TEST'],['payment_code','58']]){const input=document.querySelector('[data-field="'+field+'"]');input.value=text;input.dispatchEvent(new Event('input',{bubbles:true}));}document.querySelector('[data-action="export"]').click()`,
+      `for(const [field,text] of [['buyer_reference','TEST'],['payment_code','58']]){const input=document.querySelector('[data-field="'+field+'"]');input.value=text;input.dispatchEvent(new Event('input',{bubbles:true}));}document.querySelector('[data-action="export"]').click()`,
     );
     assert.equal(
       await win.webContents.executeJavaScript(
@@ -421,10 +470,13 @@ app.whenReady().then(async () => {
     for(const text of texts.slice(3,6)) assert.match(text,/238[,.]00/,'Foreign classic output preserves upstream item totals');
     for(const text of texts.slice(6)) assert.match(text,/249[,.]90/,'Foreign modern output preserves upstream shipping total');
     assert.ok(texts[1].includes('Versandkosten') && texts[2].includes('Versandkosten'));
-    assert.ok(texts[1].includes('USt-IdNr.') && !texts[1].includes('NIP:'));
+    assert.ok(!texts[1].includes('NIP:')); // Buyer VAT is omitted; seller VAT remains in the footer.
     assert.ok(texts[1].includes('Waldsiedlung Fichtendamm 4'));
     assert.ok(texts[1].includes('Voraussichtliche Lieferzeit: 2 Werktage.'));
-    const navigation = await win.webContents.executeJavaScript(`(() => {
+    fs.writeFileSync(path.join(testData,'header-color-review.pdf'),Buffer.from(offerPdfs[0],'base64'));
+    const headerColor=execFileSync(python,['-I','-X','utf8','-c',"import sys,pdfplumber;from io import BytesIO;p=pdfplumber.open(BytesIO(sys.stdin.buffer.read()));chars=[c for c in p.pages[0].chars if c['x0']>340 and c['top']<100 and c['text'].strip()];assert chars and all(c['non_stroking_color'] in (0,(0,),(0,0,0)) for c in chars);print('black')"],{input:Buffer.from(offerPdfs[0],'base64'),encoding:'utf8'});
+    assert.equal(headerColor.trim(),'black');
+    const navigation = await win.webContents.executeJavaScript(`(async() => {
       const lang=document.getElementById('offerLang'), template=document.getElementById('pdfTemplate');
       const previous=lang.value;
       lang.value='de';lang.dispatchEvent(new Event('change',{bubbles:true}));
@@ -435,6 +487,9 @@ app.whenReady().then(async () => {
       const entry=document.getElementById('btnOffersInvoices');entry.click();
       const selected=entry.getAttribute('aria-current')==='page' && entry.closest('.erp-nav-items')!==null;
       document.getElementById('btnOffers').click();
+      await new Promise(resolve=>setTimeout(resolve,50));
+      if (!document.querySelector('.invoiceAppDialog').hidden) document.querySelector('.invoiceAppDialog__confirm').click();
+      await new Promise(resolve=>setTimeout(resolve,50));
       const closed=document.getElementById('invoiceWorkspace').hidden;
       return {germanHidden,polishVisible,selected,closed};
     })()`);
@@ -442,23 +497,101 @@ app.whenReady().then(async () => {
     console.log('PASS: German PDF totals and layout; upstream classic/modern PL/EN/HU PDFs; language-specific controls and invoice sidebar navigation');
     const orderDraft={orderId:"customer_login",orderSerialNumber:54321,
       clientResult:{clientBillingAddress:{clientFirm:"API Kunde",clientStreet:"Teststraße 1",clientZipCode:"10317",clientCity:"Berlin",clientCountryId:"DE",clientEmail:"kunde@example.org"}},
-      productsResults:[{productName:"Original",documentNames:{de:"Deutscher Artikel"},productQuantity:"3",productOrderPriceNet:"100",productOrderPrice:"119",productVat:"19"}],
-      orderDetails:{payments:{orderCurrency:{currencyId:"EUR",orderProductsCost:"357",orderDeliveryCost:0,orderPayformCost:0,orderInsuranceCost:0}}}};
-    await win.webContents.executeJavaScript(`document.querySelector('#btnOffersInvoices').click();{const field=document.querySelector('[data-field="number"]');field.value='PRESERVE-ME';field.dispatchEvent(new Event('input',{bubbles:true}));}void 0`);
-    const transfer = async () => win.webContents.executeJavaScript(`new Promise(resolve=>window.dispatchEvent(new CustomEvent('esus:invoice-from-order',{detail:{order:${JSON.stringify(orderDraft)},language:'de',purchaseOrder:'PO-42',resolve}})))`);
+      productsResults:[{productName:"Original",documentNames:{de:"Deutscher Artikel",pl:"Polski artykuł"},productQuantity:"3",productOrderPriceNet:"100",productOrderPrice:"119",productVat:"19"}],
+      orderDetails:{prepaids:[],orderDispatchDate:"2026-12-30 11:00:00",payments:{orderPaymentDays:14,orderCurrency:{currencyId:"EUR",orderProductsCost:"357",orderDeliveryCost:0,orderPayformCost:0,orderInsuranceCost:0}}}};
+    await win.webContents.executeJavaScript(`document.querySelector('#btnOffersInvoices').click()`);
+    await waitForRenderer(win, `document.querySelector('#invoiceStatus').textContent.includes('Dane sprzedawcy są uzupełnione') && document.querySelector('[data-field="number"]').value === ''`);
+    await win.webContents.executeJavaScript(`{const field=document.querySelector('[data-field="number"]');field.value='PRESERVE-ME';field.dispatchEvent(new Event('input',{bubbles:true}));}void 0`);
+    const transfer = async () => win.webContents.executeJavaScript(`new Promise(resolve=>window.dispatchEvent(new CustomEvent('esus:invoice-from-order',{detail:{order:${JSON.stringify(orderDraft)},language:'pl',purchaseOrder:'PO-42',resolve}})))`);
     const canceledTransfer = transfer();
-    await wait(100);
+    await waitForRenderer(win, `!document.querySelector('.invoiceAppDialog').hidden`);
     await win.webContents.executeJavaScript(`document.querySelector('.invoiceAppDialog__cancel').click()`);
     assert.equal(await canceledTransfer,false);
     assert.equal(await win.webContents.executeJavaScript(`document.querySelector('[data-field="number"]').value`),'PRESERVE-ME');
     const acceptedTransfer = transfer();
-    await wait(100);
+    await waitForRenderer(win, `!document.querySelector('.invoiceAppDialog').hidden`);
     await win.webContents.executeJavaScript(`document.querySelector('.invoiceAppDialog__confirm').click()`);
     assert.equal(await acceptedTransfer,true);
+    const documentLocale=await win.webContents.executeJavaScript(`({language:document.querySelector('[data-invoice-control="invoiceLanguage"]').value,description:document.querySelector('[data-field="line.description"]').value})`);
+    assert.deepEqual(documentLocale,{language:'de',description:'Deutscher Artikel'});
     const transferred=await win.webContents.executeJavaScript(`({number:document.querySelector('[data-field="number"]').value,source:document.querySelector('[data-field="source_order"]').value,net:document.querySelector('[data-field="net_total"]').value,po:document.querySelector('[data-field="purchase_order"]').value,pdfImport:!!document.querySelector('[data-action="import"]'),imageHidden:document.querySelector('#invoicePreviewImage').hidden,open:!document.querySelector('#invoiceWorkspace').hidden})`);
-    assert.deepEqual(transferred,{number:'',source:'54321',net:'300.00',po:'PO-42',pdfImport:true,imageHidden:true,open:true});
+    assert.deepEqual(transferred,{number:'RE-DE-54321',source:'54321',net:'300.00',po:'PO-42',pdfImport:true,imageHidden:true,open:true});
     fs.writeFileSync(path.join(__dirname,'invoice-order-ui.png'),(await win.webContents.capturePage()).toPNG());
-    console.log('PASS: IdoSell draft handoff, dirty cancel/confirm, decimal amounts, shared editor and preserved PDF importer');
+    console.log('PASS: IdoSell draft handoff defaults to German document/product text despite Polish UI language; dirty cancel/confirm, decimal amounts and PDF importer preserved');
+    const businessDocuments = await win.webContents.executeJavaScript(`(async()=>{
+      const {buildGermanOrderDocument}=await import('./app/ui/iaiOrders.js');
+      const {buildBusinessDocumentHtml}=await import('./app/export/document-layout.js');
+      const order={orderId:'TEST-ORDER',orderSerialNumber:55520,
+        clientBillingAddress:{clientFirm:'Buyer GmbH',clientStreet:'Buyerstrasse 1',clientZipCode:'10115',clientCity:'Berlin',clientCountryName:'Niemcy',clientNip:'DE111111111'},
+        clientDeliveryAddress:{clientDeliveryAddressFirm:'Delivery GmbH',clientDeliveryAddressStreet:'Lieferstrasse 2',clientDeliveryAddressZipCode:'20095',clientDeliveryAddressCity:'Hamburg',clientDeliveryAddressCountryName:'Niemcy'},
+        productsResults:[{productName:'RAM',productQuantity:'3',productOrderPriceNet:'100',productOrderPrice:'119',productVat:'19'},
+          {productName:'Cable',productQuantity:'7',productOrderPriceNet:'10',productOrderPrice:'11.9',productVat:'19'}],
+        orderDetails:{orderDispatchDate:'2026-12-30 12:00:00',payments:{orderPaymentType:'tradecredit',orderPaymentDays:0,orderCurrency:{currencyId:'EUR',orderProductsCost:'440.30',orderDeliveryCost:'14.99',orderPayformCost:0,orderInsuranceCost:0}}}};
+      return ['confirmation','wz','invoice'].map(type=>({type,html:buildBusinessDocumentHtml(buildGermanOrderDocument(order,type))}));
+    })()`);
+    for (const {type,html} of businessDocuments) {
+      const previewFile=path.join(testData,`business-${type}.html`);
+      fs.writeFileSync(previewFile,html);
+      const preview=new BrowserWindow({show:false,webPreferences:{sandbox:true}});
+      try {
+        await preview.loadFile(previewFile);
+        assert.equal(await preview.webContents.executeJavaScript(`getComputedStyle(document.querySelector('.seller')).color`),'rgb(0, 0, 0)');
+        const pdf=await preview.webContents.printToPDF({printBackground:true,preferCSSPageSize:true});
+        fs.writeFileSync(path.join(testData,`business-${type}.pdf`),pdf);
+        const text=execFileSync(python,['-I','-X','utf8','-c',"import sys;from io import BytesIO;from pypdf import PdfReader;print('\\n'.join(p.extract_text() for p in PdfReader(BytesIO(sys.stdin.buffer.read())).pages))"],{input:pdf,encoding:'utf8'});
+        assert.match(text,/Deutschland/);
+        assert.ok(!text.includes('Niemcy'));
+        if(type==='wz') {
+          assert.match(text,/Delivery GmbH/);assert.match(text,/Lieferstrasse 2/);
+          assert.ok(!text.includes('DE111111111') && !text.includes('Versandkosten'));
+        } else {
+          assert.match(text,/Versandkosten/);assert.match(text,/455,29/);assert.match(text,/382,60/);
+          assert.equal(text.includes('DE111111111'),type==='invoice');
+          if(type==='invoice') {
+            assert.match(text,/Rechnung RE-DE-55520/);
+            assert.match(text,/Rechnungsdatum:/);
+            assert.match(text,/Zahlung: Kauf auf Rechnung – fällig am/);
+            assert.match(text,/Lieferdatum:/);
+            assert.ok(!text.includes('TEST-ORDER') && !text.includes('Leistungszeitraum'));
+          }
+        }
+      } finally {preview.destroy();}
+    }
+    console.log('PASS: printed German confirmation/delivery/invoice PDFs, quantity totals, shipping, country translation and buyer VAT placement');
+    const positionRounding = await win.webContents.executeJavaScript(`(async()=>{
+      const invoice=await window.invoiceAPI.request({action:'defaults'});
+      Object.assign(invoice,{number:'TEST-POSITION-ROUNDING-'+Date.now(),issue_date:'2026-12-31',delivery_date:'2026-12-31',due_date:'2027-01-01',
+        buyer:{name:'Test buyer',street:'Teststrasse 1',postcode:'10115',city:'Berlin',country:'DE',endpoint:'test@example.invalid',endpoint_scheme:'EM',vat_id:'',tax_id:''},
+        buyer_reference:'TEST-ONLY',payment_code:'58',net_total:'428.49',tax_total:'81.42',gross_total:'509.91',paid:'0.00',payable:'509.91',
+        lines:[{identifier:'1',description:'Test goods',quantity:'3',unit:'C62',net_price:'140.87',net_amount:'422.61',tax_rate:'19',tax_amount:'80.30',gross_amount:'502.91',source_gross_price:''},
+          {identifier:'2',description:'Versandkosten',quantity:'1',unit:'C62',net_price:'5.88',net_amount:'5.88',tax_rate:'19',tax_amount:'1.12',gross_amount:'7.00',source_gross_price:''}]});
+      const before=JSON.stringify(invoice),results=[];
+      for(const target of ['XRechnung','ZUGFeRD EN16931'])
+        results.push(await window.invoiceAPI.request({action:'export',invoice,target,language:'de'}));
+      return {results,unchanged:JSON.stringify(invoice)===before};
+    })()`);
+    assert.equal(positionRounding.unchanged,true);
+    for(const result of positionRounding.results) {
+      assert.equal(result.valid,true,JSON.stringify(result));
+      assert.equal(result.rounding_confirmation,undefined);
+      assert.ok(fs.existsSync(result.path));
+    }
+    console.log('PASS: position-rounded VAT exports through the real host, unchanged amounts, both formats and no override');
+    const proforma=process.env.ESUS_TEST_PROFORMA || path.join(app.getPath('downloads'),'Pro_forma_Rechnung_Nr_56280.pdf');
+    if(fs.existsSync(proforma)) {
+      importPdfPath=proforma;
+      await win.webContents.executeJavaScript(`document.querySelector('[data-action="import"]').click()`);
+      await waitForRenderer(win,`!document.querySelector('.invoiceAppDialog').hidden`);
+      await win.webContents.executeJavaScript(`document.querySelector('.invoiceAppDialog__confirm').click()`);
+      await waitForRenderer(win,`document.querySelector('[data-field="number"]').value === 'RE-DE-56280' && !document.querySelector('[data-action="export"]').disabled && !document.querySelector('#invoicePreviewImage').hidden`);
+      const fields=await win.webContents.executeJavaScript(`Object.fromEntries(['number','issue_date','delivery_date','due_date','net_total','tax_total','gross_total','paid','payable'].map(key=>[key,document.querySelector('[data-field="'+key+'"]').value]))`);
+      assert.equal(fields.number,'RE-DE-56280');
+      assert.equal(fields.delivery_date,fields.issue_date);
+      assert.equal(fields.due_date,'01.01.2027');
+      assert.deepEqual([fields.net_total,fields.tax_total,fields.gross_total,fields.paid,fields.payable],['435.21','82.69','517.90','0.00','517.90']);
+      assert.match(fields.issue_date,/^\d{2}\.\d{2}\.\d{4}$/);
+      console.log('PASS: existing PDF-import UI recognizes the real proforma, preserves source amounts/deadline, proposes RE-DE number and editable current delivery date');
+    }
     app.exit(0);
   } catch (error) {
     console.error(error);

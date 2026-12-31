@@ -99,9 +99,8 @@ def inspect_invoice(inv: Invoice, target="XRechnung") -> list[str]:
             errors.append("Positionsnettosumme weicht von Rechnungsnetto ab. Eventuelle Rabatte separat klären.")
         if money(sum((number(line.tax_amount) for line in inv.lines), Decimal(0))) != money(tax):
             errors.append("Summe der ausgewiesenen Positionssteuern weicht von der Rechnungssteuer ab.")
-        rate = Decimal("19") if inv.tax_case == "19 % Deutschland" else Decimal("0")
-        if money(net * rate / 100) != money(tax):
-            errors.append("Steuer auf die Nettosumme weicht vom ausgewiesenen Steuerbetrag ab; Rundung prüfen.")
+        # VAT-category calculation/tolerances are checked by the official XML
+        # validators before export. Exact equality here rejects position rounding.
         if money(net + tax) != money(gross):
             errors.append("Rechnungsnetto + Steuer stimmt nicht mit Brutto überein.")
         if money(gross - paid) != money(due):

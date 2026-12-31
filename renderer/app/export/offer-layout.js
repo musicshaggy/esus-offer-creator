@@ -57,9 +57,9 @@ function drawHeader(doc, data) {
     const image = doc.getImageProperties(data.logo);
     doc.addImage(data.logo, "PNG", left, 16, 48, 48 * image.height / image.width);
   }
-  setText(doc, 14, true, colors.heading);
+  setText(doc, 14, true, [0,0,0]);
   doc.text(company.name, right, 20, { align: "right" });
-  setText(doc, 9, true, colors.heading);
+  setText(doc, 9, true, [0,0,0]);
   doc.text(company.street, right, 26, { align: "right" });
   doc.text(company.city, right, 31, { align: "right" });
   setText(doc, 7, false, colors.muted);
@@ -69,8 +69,7 @@ function drawHeader(doc, data) {
   doc.setLineWidth(0.15);
   doc.line(left, 60.7, left + doc.getTextWidth(sender), 60.7);
   setText(doc, 10);
-  const customerLines = [data.customer.name, data.customer.addr,
-    data.customer.taxId ? `USt-IdNr.: ${data.customer.taxId}` : ""]
+  const customerLines = [data.customer.name, data.customer.addr]
     .filter(Boolean).flatMap(value => doc.splitTextToSize(value, design.address.textWidth));
   doc.text(customerLines, left, 66, { lineHeightFactor: 4.5 / (10 * 25.4 / 72) });
   const customerBottom = 66 + Math.max(0, customerLines.length - 1) * 4.5;
